@@ -1,0 +1,33 @@
+{
+  "window_settings": {
+    "position": [
+      602,
+      235
+    ],
+    "always_on_top": false
+  },
+  "Wave Machine": {
+    "resolution_fft": 1024,
+    "sensitivity": 0.29559748427672955,
+    "speed": 1.0,
+    "thickness": 3.4849056603773585,
+    "primary_color": 295,
+    "secondary_color": 345,
+    "accent_color": 0,
+    "line_weight": 4.0,
+    "glow_intensity": 5.0
+  },
+  "last_mode_index": 0,
+  "VU Meters": {
+    "resolution_fft": 1024,
+    "sensitivity": 1.21,
+    "speed": 3.033018867924528,
+    "thickness": 3.0,
+    "primary_color": 283,
+    "secondary_color": 93,
+    "accent_color": 95,
+    "aura_reactivity": 1.4088050314465408,
+    "aura_bloom": 0.9937106918238993
+  },
+  "audio_source": "line"
+}

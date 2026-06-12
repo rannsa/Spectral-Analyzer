@@ -1,0 +1,402 @@
+import pygame
+import sys
+import numpy as np
+import pyaudio
+import random
+import time
+import math
+from scipy.fftpack import fft
+
+# 1. Initialize Engine & Canvas Environment
+pygame.init()
+SCREEN_WIDTH, SCREEN_HEIGHT = 2560, 720
+screen = pygame.display.set_mode((SCREEN_WIDTH, SCREEN_HEIGHT))
+pygame.display.set_caption("Acoustic Horizon Indicator")
+
+# 2. Audio Capture Configuration
+CHUNK = 1024               
+FORMAT = pyaudio.paInt16
+CHANNELS = 1
+RATE = 44100
+p = pyaudio.PyAudio()
+
+try:
+    stream = p.open(format=FORMAT, channels=CHANNELS, rate=RATE, input=True, frames_per_buffer=CHUNK)
+except Exception as e:
+    print(f"Error opening microphone: {e}")
+    sys.exit()
+
+# 3. Canvas Grid Geometry Setup
+NUM_POINTS = 240                 
+X_SPACING = SCREEN_WIDTH / (NUM_POINTS - 1)
+BASELINE_Y = int(SCREEN_HEIGHT * 0.40)  
+
+AVAILABLE_HEADROOM = float(BASELINE_Y - 40)
+ABS_CEILING_LIMIT = AVAILABLE_HEADROOM * 0.75
+
+# ==============================================================================
+#                      --- GLOBAL PARAMETRIC TUNING CONTROLS ---
+# ==============================================================================
+AUDIO_TRIGGER_GATE = 8.8          
+
+# --- TUNING: FURTHER COMPRESS VERTICAL PROFILE BY 40% ---
+# Scale factor reduced from 0.575 down to a hyper-stabilized 0.345
+BASE_VISUAL_SCALE = 0.345          
+
+GLOBAL_SCAN_DELAY = 1.0 / 1.05     
+INTERNAL_FAST_DELAY = 1.0 / 5.3    
+SHATTER_MASK_PROBABILITY = 0.02    
+# ==============================================================================
+
+# HOOKE'S LAW SPRING CONFIGURATIONS (Fluid Elastic Resonance Across Plane)
+SPRING_K = 0.082                  
+DAMPING = 0.84                   
+
+last_global_scan_time = 0.0
+last_frame_volume = 0.0
+
+# 6 listening channels with 12 parallel transients per zone
+NUM_CHANNELS = 6
+CASCADES_PER_CHANNEL = 12          
+
+track_is_active = [[False] * CASCADES_PER_CHANNEL for _ in range(NUM_CHANNELS)]
+track_start_x = [[0] * CASCADES_PER_CHANNEL for _ in range(NUM_CHANNELS)]
+track_end_x = [[0] * CASCADES_PER_CHANNEL for _ in range(NUM_CHANNELS)]
+track_start_times = [[0.0] * CASCADES_PER_CHANNEL for _ in range(NUM_CHANNELS)]
+track_lifespans = [[0.0] * CASCADES_PER_CHANNEL for _ in range(NUM_CHANNELS)]
+track_height_modifier = [[1.0] * CASCADES_PER_CHANNEL for _ in range(NUM_CHANNELS)]
+track_audio_target = [[0] * CASCADES_PER_CHANNEL for _ in range(NUM_CHANNELS)]
+track_transient_emphasis = [[1.0] * CASCADES_PER_CHANNEL for _ in range(NUM_CHANNELS)]
+
+# Viscous abandoned tracker floor decay multiplier
+abandonED_DECAY_RATE = 0.965        
+
+# Decoupled stopwatch tickers per single cascade lane slot
+track_last_fast_sample_time = [[0.0] * CASCADES_PER_CHANNEL for _ in range(NUM_CHANNELS)]
+
+# Persistent historical memory buffer
+last_selected_spectral_elements = [0] * 4 
+
+# Structural node tracking arrays
+track_last_checkpoints = [[[] for _ in range(CASCADES_PER_CHANNEL)] for _ in range(NUM_CHANNELS)]
+track_checkpoint_heights = [[{} for _ in range(CASCADES_PER_CHANNEL)] for _ in range(NUM_CHANNELS)]
+
+# Physics node fields calculated smoothly at 60 FPS
+current_heights = [0.0] * NUM_POINTS
+velocities = [0.0] * NUM_POINTS
+
+# --- CHROMATIC GRADIENT ENGINE: ASYMMETRIC BIAS SCALING ---
+def get_smooth_6_phase_color(y_coordinate):
+    pixel_height_above_baseline = float(BASELINE_Y - y_coordinate)
+    max_height_reference = 195.0
+    
+    color_ratio = min(1.0, max(0.0, pixel_height_above_baseline / max_height_reference))
+    
+    color_nodes = [
+        (235, 238, 245),    # Phase 1: Floor Rest = Arctic Silver White
+        (130, 40, 240),     # Phase 2: Low-Tier = Deep Neon Violet
+        (0, 150, 255),      # Phase 3: Lower-Mid = Royal Cobalt Blue
+        (0, 210, 220),      # Phase 4: Upper-Mid = Cyber Cyan
+        (255, 160, 10),     # Phase 5: High-Tier = Sunset Amber Orange
+        (230, 15, 35)       # Phase 6: Peak Ceiling = Pure Crimson Red
+    ]
+    
+    if color_ratio < 0.35:
+        base_index = 0
+        blend_weight = color_ratio / 0.35
+    elif color_ratio < 0.65:
+        base_index = 1
+        blend_weight = (color_ratio - 0.35) / 0.30
+    elif color_ratio < 0.82:
+        base_index = 2
+        blend_weight = (color_ratio - 0.65) / 0.17
+    elif color_ratio < 0.93:
+        base_index = 3
+        blend_weight = (color_ratio - 0.82) / 0.11
+    else:
+        base_index = 4
+        blend_weight = (color_ratio - 0.93) / 0.07
+        
+    blend_weight = min(1.0, max(0.0, blend_weight))
+    color_a = color_nodes[base_index]
+    color_b = color_nodes[base_index + 1]
+    
+    r = int((1.0 - blend_weight) * color_a[0] + blend_weight * color_b[0])
+    g = int((1.0 - blend_weight) * color_a[1] + blend_weight * color_b[1])
+    b = int((1.0 - blend_weight) * color_a[2] + blend_weight * color_b[2])
+    
+    return (r, g, b)
+
+# 4. Main Executive Control Loop
+clock = pygame.time.Clock()
+running = True
+
+while running:
+    for event in pygame.event.get():
+        if event.type == pygame.QUIT:
+            running = False
+
+    screen.fill((10, 10, 12)) 
+    current_time = time.time()
+
+    # Core 60 FPS integration frame with physical momentum safety clamp
+    for i in range(NUM_POINTS):
+        spring_force = -SPRING_K * current_heights[i]
+        velocities[i] += spring_force
+        velocities[i] *= DAMPING  
+        current_heights[i] += velocities[i]
+        
+        if current_heights[i] > ABS_CEILING_LIMIT:
+            current_heights[i] = ABS_CEILING_LIMIT
+            velocities[i] = 0.0
+            
+        if current_heights[i] < 0.1:
+            current_heights[i] = 0.0
+            velocities[i] = 0.0
+
+    # Capture raw microphone audio exactly ONCE per frame
+    try:
+        data = stream.read(CHUNK, exception_on_overflow=False)
+        audio_data = np.frombuffer(data, dtype=np.int16)
+    except Exception:
+        audio_data = np.zeros(CHUNK)
+
+    # True RMS Envelope Filter
+    master_fft_values = abs(fft(audio_data))[:CHUNK // 2]
+    master_global_volume = math.sqrt(np.mean(master_fft_values**2)) if len(master_fft_values) > 0 else 0.0
+
+    # High-threshold transient step configuration
+    volume_delta = master_global_volume - last_frame_volume
+    master_transient_multiplier = 1.0
+    if volume_delta > 6.5:  
+        master_transient_multiplier = 1.0 + (volume_delta * 0.06)
+        master_transient_multiplier = min(master_transient_multiplier, 1.45) 
+    last_frame_volume = master_global_volume
+
+    # 6-Band split matrix
+    freq_bands = [
+        np.mean(master_fft_values[0:6]),                   
+        np.mean(master_fft_values[6:14]) if len(master_fft_values) > 14 else master_global_volume,   
+        np.mean(master_fft_values[14:32]) if len(master_fft_values) > 32 else master_global_volume,  
+        np.mean(master_fft_values[32:65]) if len(master_fft_values) > 65 else master_global_volume,  
+        np.mean(master_fft_values[65:130]) if len(master_fft_values) > 130 else master_global_volume, 
+        np.mean(master_fft_values[130:220]) if len(master_fft_values) > 220 else master_global_volume 
+    ]
+
+    # A. GLOBAL COLD SCAN: Provisions fresh birth coordinates with strict zone caps
+    if current_time - last_global_scan_time > GLOBAL_SCAN_DELAY:
+        last_global_scan_time = current_time
+
+        total_active_zones_on_screen = 0
+        for x_t in range(NUM_CHANNELS):
+            for x_c in range(CASCADES_PER_CHANNEL):
+                if track_is_active[x_t][x_c]:
+                    total_active_zones_on_screen += 1
+
+        # --- TUNING: 1-TO-8 ADAPTIVE WEIGHTED DENSITY PROBABILITY MATRIX ---
+        # 1. Enforced strict absolute max clamp cap down from 10 to a tight maximum of 8
+        if total_active_zones_on_screen < 8 and master_global_volume > AUDIO_TRIGGER_GATE:
+            
+            # 2. Mathematical Weighted Gate: We calculate an intentional probability chance factor.
+            # If 0 or 1 zones exist, admission is guaranteed. If more zones fill up, the threshold to 
+            # accept a fresh block decays exponentially, heavily weighting performance down toward a median of 1.
+            current_density_penalty = float(total_active_zones_on_screen)
+            admission_probability = math.exp(-current_density_penalty * 1.35) 
+            
+            if total_active_zones_on_screen < 1 or random.random() < admission_probability:
+                for t in range(NUM_CHANNELS):
+                    for c in range(CASCADES_PER_CHANNEL):
+                        if not track_is_active[t][c]:
+                            
+                            element_selection_weights = [1.2, 1.1, 0.8, 0.5, 0.4, 0.3]
+                            for past_element in last_selected_spectral_elements:
+                                element_selection_weights[past_element] *= 0.15 
+
+                            new_target = random.choices([0, 1, 2, 3, 4, 5], weights=element_selection_weights, k=1)[0]
+                            last_selected_spectral_elements.pop(0)
+                            last_selected_spectral_elements.append(new_target)
+                            
+                            track_audio_target[t][c] = new_target
+                            channel_volume = freq_bands[new_target]
+
+                            if channel_volume > AUDIO_TRIGGER_GATE:
+                                box_width = random.randint(8, 12) if new_target in [0, 1] else random.randint(4, 7)
+                                chosen_start_x = random.randint(15, NUM_POINTS - box_width - 16)
+
+                                track_is_active[t][c] = True
+                                track_start_times[t][c] = current_time + random.uniform(-0.18, 0.18)
+                                track_lifespans[t][c] = random.choices([0.35, 0.85, 1.45, 2.15], weights=[0.25, 0.45, 0.20, 0.10], k=1)[0]
+                                track_height_modifier[t][c] = random.choices([0.35, 0.70, 1.05, 1.45], weights=[0.25, 0.45, 0.20, 0.10], k=1)[0]
+                                track_transient_emphasis[t][c] = master_transient_multiplier
+                                track_start_x[t][c] = chosen_start_x
+                                track_end_x[t][c] = chosen_start_x + box_width
+                            break 
+
+    # B. FAST ASYNCHRONOUS INTERNAL SAMPLING ENGINE OVER FLOATING CHANNELS
+    for t in range(NUM_CHANNELS):
+        for c in range(CASCADES_PER_CHANNEL):
+            if not track_is_active[t][c]:
+                continue
+
+            if current_time - track_last_fast_sample_time[t][c] > INTERNAL_FAST_DELAY:
+                track_last_fast_sample_time[t][c] = current_time
+
+                active_element_hook = track_audio_target[t][c]
+                segment_volume = freq_bands[active_element_hook]
+
+                # Island Hopping Migration Loop
+                if current_time - track_start_times[t][c] > track_lifespans[t][c]:
+                    old_x1 = track_start_x[t][c]
+                    old_x2 = track_end_x[t][c]
+                    
+                    for dump_idx in range(old_x1, old_x2 + 1):
+                        if dump_idx in track_checkpoint_heights[t][c]:
+                            current_heights[dump_idx] = track_checkpoint_heights[t][c][dump_idx]
+
+                    box_width = old_x2 - old_x1
+                    jump_distance = random.randint(74, 222) 
+                    direction_sign = random.choice([-1, 1])
+                    
+                    new_start_x = old_x1 + (jump_distance * direction_sign)
+                    if new_start_x < 15 or new_start_x > NUM_POINTS - box_width - 16:
+                        new_start_x = random.randint(15, NUM_POINTS - box_width - 16)
+                    
+                    track_start_x[t][c] = new_start_x
+                    track_end_x[t][c] = new_start_x + box_width
+                    track_start_times[t][c] = current_time 
+                    track_lifespans[t][c] = random.choices([0.85, 1.45, 2.15], weights=[0.40, 0.45, 0.15], k=1)[0]
+                    
+                    track_last_checkpoints[t][c] = []
+                    track_checkpoint_heights[t][c] = {}
+                    continue
+
+                if segment_volume > 3:
+                    x1 = track_start_x[t][c]
+                    x2 = track_end_x[t][c]
+
+                    smooth_top_targets = [0.0] * NUM_POINTS
+
+                    if len(track_last_checkpoints[t][c]) == 0 or random.random() > 0.80:
+                        checkpoints = [x1]
+                        curr = x1 + 1
+                        while curr < x2 and len(checkpoints) < 3:
+                            checkpoints.append(curr)
+                            curr += 1 
+                        checkpoints.append(x2)
+                        track_last_checkpoints[t][c] = checkpoints
+                    else:
+                        checkpoints = track_last_checkpoints[t][c]
+
+                    raw_height_targets = {}
+                    last_calculated_height = -1.0
+                    has_dropped_prematurely = False
+
+                    # Logarithmic Master Compression
+                    raw_volume_factor = segment_volume * BASE_VISUAL_SCALE * track_height_modifier[t][c] * track_transient_emphasis[t][c]
+                    base_compressed_amplitude = 437.0 * np.log10(1.0 + (raw_volume_factor / 437.0))
+                    
+                    altitude_ratio = min(1.0, base_compressed_amplitude / 140.0)
+                    dissociative_strength = math.pow(altitude_ratio, 3.0)  
+                    
+                    decorrelation_multiplier = random.choices(
+                        [0.35, 0.75, 1.10, 1.45], weights=[0.35, 0.45, 0.15, 0.05], k=1
+                    )[0]
+                    
+                    final_multiplier = (1.0 - dissociative_strength) * 1.0 + dissociative_strength * decorrelation_multiplier
+                    final_asynchronous_amplitude = base_compressed_amplitude * final_multiplier
+
+                    for idx in checkpoints:
+                        if idx == x1 or idx == x2:
+                            continue
+                        
+                        if not has_dropped_prematurely and random.random() < SHATTER_MASK_PROBABILITY:
+                            raw_height_targets[idx] = 0.0
+                            last_calculated_height = 0.0
+                            has_dropped_prematurely = True
+                            continue
+                        
+                        if has_dropped_prematurely and last_calculated_height == 0.0 and random.random() > 0.40:
+                            new_jump_h = final_asynchronous_amplitude * random.uniform(1.02, 1.08)
+                            raw_height_targets[idx] = new_jump_h
+                            last_calculated_height = new_jump_h
+                            continue
+
+                        if last_calculated_height >= 0.0 and random.random() < (0.80 + (1.0 - dissociative_strength) * 0.19):
+                            raw_height_targets[idx] = last_calculated_height
+                        else:
+                            inner_variance_bounds = 1.0 - (0.15 * dissociative_strength)
+                            raw_randomness_multiplier = random.uniform(inner_variance_bounds, 2.0 - inner_variance_bounds)
+                            fresh_h = final_asynchronous_amplitude * raw_randomness_multiplier
+                            raw_height_targets[idx] = fresh_h
+                            last_calculated_height = fresh_h
+
+                    calculated_internal_heights = [v for v in raw_height_targets.values() if v > 0]
+                    reference_internal_peak = np.mean(calculated_internal_heights) if len(calculated_internal_heights) > 0 else 25.0
+
+                    for idx in checkpoints:
+                        if idx != x1 and idx != x2:
+                            smooth_top_targets[idx] = raw_height_targets[idx]
+                            continue
+                        
+                        if random.random() < 0.98:
+                            smooth_top_targets[idx] = reference_internal_peak * random.choice([0.95, 1.02])
+                        else:
+                            smooth_top_targets[idx] = reference_internal_peak * 0.5
+                        
+                        damped_h = AVAILABLE_HEADROOM * np.log10(1.0 + (smooth_top_targets[idx] / AVAILABLE_HEADROOM))
+                        smooth_top_targets[idx] = min(max(damped_h, 0.0), ABS_CEILING_LIMIT)
+
+                    # Persistence filtering
+                    for idx in checkpoints:
+                        target_h = smooth_top_targets[idx]
+                        if idx in track_checkpoint_heights[t][c]:
+                            prev_h = track_checkpoint_heights[t][c][idx]
+                            target_h = (prev_h * 0.35) + (target_h * 0.65)
+                        
+                        track_checkpoint_heights[t][c][idx] = target_h
+                        smooth_top_targets[idx] = target_h
+
+                    # Straight line vector interpolation
+                    for i_c in range(len(checkpoints) - 1):
+                        p1, p2 = checkpoints[i_c], checkpoints[i_c+1]
+                        for fill_idx in range(p1 + 1, p2):
+                            weight = (fill_idx - p1) / (p2 - p1)
+                            target_fill_h = (1.0 - weight) * smooth_top_targets[p1] + weight * smooth_top_targets[p2]
+                            
+                            if smooth_top_targets[fill_idx] > 0:
+                                smooth_top_targets[fill_idx] = (smooth_top_targets[fill_idx] * 0.35) + (target_fill_h * 0.65)
+                            else:
+                                smooth_top_targets[fill_idx] = target_fill_h
+
+                    # Dispatch forces into spring velocities
+                    for fill_idx in range(x1, x2 + 1):
+                        if smooth_top_targets[fill_idx] > current_heights[fill_idx]:
+                            velocities[fill_idx] = (smooth_top_targets[fill_idx] - current_heights[fill_idx]) * 0.95
+
+    # E. RENDER PIPELINE: Continuous Multi-Phase Smooth Backdrop Engine
+    for i in range(NUM_POINTS - 1):
+        if current_heights[i] > 0 and not any(track_is_active[t][c] and track_start_x[t][c] <= i <= track_end_x[t][c] for t in range(NUM_CHANNELS) for c in range(CASCADES_PER_CHANNEL)):
+            current_heights[i] *= abandonED_DECAY_RATE
+
+        x1_pos = int(i * X_SPACING)
+        y1_pos = BASELINE_Y - int(current_heights[i])
+        
+        x2_pos = int((i + 1) * X_SPACING)
+        y2_pos = BASELINE_Y - int(current_heights[i + 1])
+        
+        midpoint_y = (y1_pos + y2_pos) // 2
+        line_color = get_smooth_6_phase_color(midpoint_y)
+
+        pygame.draw.line(screen, line_color, (x1_pos, y1_pos), (x2_pos, y2_pos), 3)
+
+    # Render permanent silver dividing baseline center plane
+    pygame.draw.line(screen, (235, 238, 245), (0, BASELINE_Y), (SCREEN_WIDTH, BASELINE_Y), 3)
+
+    pygame.display.flip()
+    clock.tick(60)
+
+stream.stop_stream()
+stream.close()
+p.terminate()
+pygame.quit()
+sys.exit()
